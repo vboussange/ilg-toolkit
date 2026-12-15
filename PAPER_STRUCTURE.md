@@ -36,9 +36,24 @@ Using AlphaEarth embeddings for higher resolution and more information on the la
 ## Experiments
 
 ### Tested on Wade et al. and Antunes et al. datasets
-Validated the pipeline on two different datasets, more than 20 regions
+Validated the pipeline on two different datasets, with more than 200 samples across more than 20 regions and 3 different species. 
+
+### Tested against ResistanceGA (we could add CircuitScape?)
+Tested in the same conditions against the industry standard.
+
+### Comprehensive pipeline testing
+Tested on 2 models, 2 features sets and across multiple different regularization sigmas.
 
 ## Results
+
+### ILG-Toolkit's model is faster and better
+Across all metrics log-libear model is consistently superior to ResistanceGA while being 30x-180x faster.
+
+### Pooling prevents overfitting on region's noise but suffers on coarse features
+Pooled models manage to reliably recover conductive landscape even in unsampled areas leveraging information from multiple regions, while being very robust to overfitting. On low resolution features, like GEO, it risks underfitting.
+
+### AlphaEarth recovers a more fine grained conductance grid and detects relevant sub-canopy information 
+Models trained on AlphaEarth manage to detect barriers invisible on GEO rasters and is precise even where GEO models are quasi-blind (uniform forest).
 
 ## Conclusions
 
