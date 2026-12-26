@@ -1,0 +1,31 @@
+# Python / build / tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+site/
+.cache/
+
+# Data, heavy outputs, logs, and local scratch
+data/
+examples/data/
+results/
+obsoleted/results/
+obsoleted/logs/
+logs/
+.out-of-scope/
+/quickstart.png
+/examples/quickstart.png
+
+# Large binary/geospatial/archive artifacts
+*.tar.gz
+*.zip
+*.tif
+*.tiff
+*.npy
+*.npz
+*.parquet
