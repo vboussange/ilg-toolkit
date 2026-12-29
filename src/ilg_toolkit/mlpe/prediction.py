@@ -7,7 +7,6 @@ from jax.scipy.linalg import cho_solve
 from ..data import _validate_pairs, PairwiseObservations, TargetSpec
 from ..prediction import Prediction
 from .fit import MLPECalibration, MLPEError
-from .likelihood import _apply_saturation_link
 
 
 def _query(distances, pairs):
@@ -76,13 +75,6 @@ def _predict_mlpe(
     if (support is None) != (support_distances is None):
         raise MLPEError("Support observations and their distances must be supplied together")
     distances, pairs, canonical = _query(distances, pairs)
-    if calibration.saturation_rate is not None:
-        distances = _apply_saturation_link(
-            distances,
-            calibration.saturation_rate,
-            scale=calibration.saturation_scale,
-            kind=calibration.saturation_kind,
-        )
     model_values = (
         calibration.intercept
         + calibration.slope * (distances - calibration.distance_center) / calibration.distance_scale
@@ -143,13 +135,6 @@ def _condition_on_support(
 ) -> tuple[tuple[str, ...], jax.Array, jax.Array]:
     """Conditions population effects on support observations with the calibration fixed."""
     distances, pairs, canonical = _query(support_distances, support_observations.observed_pairs)
-    if calibration.saturation_rate is not None:
-        distances = _apply_saturation_link(
-            distances,
-            calibration.saturation_rate,
-            scale=calibration.saturation_scale,
-            kind=calibration.saturation_kind,
-        )
     calibration_pairs = tuple((min(pair), max(pair)) for pair in calibration.calibration_pairs)
     if set(canonical) & set(calibration_pairs):
         raise MLPEError("Support pairs must be disjoint from the calibration pairs")

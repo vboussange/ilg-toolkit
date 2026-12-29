@@ -10,6 +10,7 @@ from .config import TrainingConfig
 from .data import PairwiseObservations, RegionBatch, TargetSpec
 from .ensemble import Ensemble, EnsemblePrediction
 from .losses import AbstractLoss, Log1pLoss, MLPELoss
+from .metrics import compute_conductance_stability, compute_embedding_stability
 from .model import LandscapeGeneticsModel
 from .penalties import RidgePenalty
 from .persistence import ArtifactError, load_model, save_model
@@ -36,6 +37,8 @@ __all__ = [
     "TargetSpec",
     "TrainingConfig",
     "TrainingState",
+    "compute_conductance_stability",
+    "compute_embedding_stability",
     "fit_calibration_head",
     "load_model",
     "save_model",

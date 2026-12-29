@@ -1,7 +1,7 @@
 """Training configuration."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from numbers import Integral
 from typing import Any
 
@@ -9,9 +9,6 @@ import optax
 
 from ._checks import _is_finite_real, _positive_integer
 from .losses import AbstractLoss
-
-
-_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -76,50 +73,10 @@ class TrainingConfig:
     species_microbatch_size: int | None = None
     seed: int = 0
     penalty: Callable[[Any], Any] | None = None
-    sat_head: bool = False
-    sat_head_type: str | None = None
-    sat_beta_prior_sd: Any = _UNSET
 
     def __post_init__(self):
         if not isinstance(self.loss, AbstractLoss):
             raise ValueError("loss must be an AbstractLoss")
-        if not isinstance(self.sat_head, bool):
-            raise ValueError("sat_head must be a bool")
-        loss_sat = getattr(self.loss, "sat_head", False)
-        sat_head = self.sat_head or loss_sat
-        object.__setattr__(self, "sat_head", sat_head)
-
-        if self.sat_head_type is None:
-            resolved_type = getattr(self.loss, "sat_head_type", "exp")
-        else:
-            resolved_type = self.sat_head_type
-        object.__setattr__(self, "sat_head_type", resolved_type)
-
-        if self.sat_beta_prior_sd is _UNSET:
-            resolved_prior = getattr(self.loss, "sat_beta_prior_sd", 1.0)
-        else:
-            resolved_prior = self.sat_beta_prior_sd
-        if resolved_prior is not None:
-            if not _is_finite_real(resolved_prior) or resolved_prior <= 0:
-                raise ValueError("sat_beta_prior_sd must be a positive finite real number or None")
-            resolved_prior = float(resolved_prior)
-        object.__setattr__(self, "sat_beta_prior_sd", resolved_prior)
-
-        if sat_head:
-            if not hasattr(self.loss, "sat_head"):
-                raise ValueError(f"Loss {type(self.loss).__name__} does not support sat_head=True")
-            loss_updates: dict[str, Any] = {}
-            if getattr(self.loss, "sat_head", False) != sat_head:
-                loss_updates["sat_head"] = sat_head
-            if hasattr(self.loss, "sat_head_type") and self.loss.sat_head_type != resolved_type:
-                loss_updates["sat_head_type"] = resolved_type
-            if (
-                hasattr(self.loss, "sat_beta_prior_sd")
-                and self.loss.sat_beta_prior_sd != resolved_prior
-            ):
-                loss_updates["sat_beta_prior_sd"] = resolved_prior
-            if loss_updates:
-                object.__setattr__(self, "loss", replace(self.loss, **loss_updates))
         if (
             isinstance(self.seed, bool)
             or not isinstance(self.seed, Integral)

@@ -86,8 +86,6 @@ class DirectCalibrationHead(AbstractCalibrationHead):
     """
 
     target: TargetSpec
-    saturation_params: dict[tuple[str, str | None], tuple[float, float, float, float]] | None = None
-    saturation_kind: str = "exp"
 
     def __check_init__(self):
         if not isinstance(self.target, TargetSpec):
@@ -111,7 +109,7 @@ class DirectCalibrationHead(AbstractCalibrationHead):
             distances: Ecological distances, one per pair in ``pairs``.
             pairs: Ordered sampling-unit pairs of the region.
             region_name: Name of the region holding the pairs.
-            species: Unused unless a per-group saturation link was fitted.
+            species: Unused.
             individual_based: Unused; the direct calibration head applies to
                 individuals and populations.
             known_effects: Must be ``False``.
@@ -130,29 +128,6 @@ class DirectCalibrationHead(AbstractCalibrationHead):
         if known_effects or support is not None or support_distances is not None:
             raise ValueError(
                 "A direct calibration head does not support population-effect conditioning"
-            )
-        if self.saturation_params is not None:
-            params = self.saturation_params.get((region_name, species))
-            if params is None and species is None and len(self.saturation_params) == 1:
-                params = next(iter(self.saturation_params.values()))
-            if params is None:
-                raise ValueError(
-                    f"Region {region_name!r}, species {species!r} has no saturation calibration"
-                )
-            if len(params) == 4:
-                d_max, beta, alpha, r_scale = params
-            else:
-                d_max, beta, alpha = params
-                r_scale = 1.0
-            from .mlpe.likelihood import _apply_full_saturation_link
-
-            distances = _apply_full_saturation_link(
-                distances,
-                d_max,
-                beta,
-                alpha,
-                scale=r_scale,
-                kind=self.saturation_kind,
             )
         return Prediction(
             self.target.inverse(distances),

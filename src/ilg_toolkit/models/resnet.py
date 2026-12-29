@@ -110,16 +110,12 @@ class ResNet9Conductance(ConductanceModel):
     residual1: _ResidualBlock
     residual2: _ResidualBlock
     output: eqx.nn.Linear
-    log_screening: jax.Array | None = None
     species: tuple[str, ...] | None = eqx.field(static=True)
     channels: tuple[int, int, int] = eqx.field(static=True)
     patch_size: int = eqx.field(static=True)
     min_conductance: float = eqx.field(static=True)
     patch_microbatch_size: int | None = eqx.field(static=True)
     solver: lx.AbstractLinearSolver = eqx.field(static=True)
-    grounded: bool = eqx.field(default=False, static=True)
-    min_screening: float = eqx.field(default=1e-6, static=True)
-    max_screening: float = eqx.field(default=100.0, static=True)
 
     def __init__(
         self,
@@ -131,10 +127,6 @@ class ResNet9Conductance(ConductanceModel):
         min_conductance: float = 1e-6,
         patch_microbatch_size: int | None = None,
         solver: lx.AbstractLinearSolver | None = None,
-        grounded: bool = False,
-        initial_screening: float = 1e-2,
-        min_screening: float = 1e-6,
-        max_screening: float = 100.0,
         key: jax.Array,
     ):
         species = _species_names(species)
@@ -152,18 +144,6 @@ class ResNet9Conductance(ConductanceModel):
             or min_conductance <= 0
         ):
             raise ValueError("min_conductance must be a finite positive real number")
-        if not isinstance(grounded, bool):
-            raise TypeError("grounded must be a bool")
-        if (
-            any(
-                isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value)
-                for value in (initial_screening, min_screening, max_screening)
-            )
-            or not 0 < min_screening < initial_screening < max_screening
-        ):
-            raise ValueError(
-                "Require finite screening bounds 0 < min_screening < initial_screening < max_screening"
-            )
         patch_microbatch_size = _positive_integer(
             "patch_microbatch_size", patch_microbatch_size, optional=True
         )
@@ -187,32 +167,6 @@ class ResNet9Conductance(ConductanceModel):
         self.min_conductance = float(min_conductance)
         self.patch_microbatch_size = patch_microbatch_size
         self.solver = solver
-        self.grounded = grounded
-        self.min_screening = float(min_screening)
-        self.max_screening = float(max_screening)
-        self.log_screening = (
-            jnp.full(count, math.log(float(initial_screening) - float(min_screening)))
-            if grounded
-            else None
-        )
-
-    @property
-    def log_gamma(self) -> jax.Array | None:
-        """Alias for ``log_screening`` (the trainable log-screening parameter of ``L + gamma * I``)."""
-        return self.log_screening
-
-    def screening(self, species_index: int | jax.Array) -> jax.Array | None:
-        """Returns one species' positive screening parameter ``gamma`` for ``L + gamma * I``, or ``None``."""
-        if not self.grounded or self.log_screening is None:
-            return None
-        raw = jnp.asarray(self.log_screening[species_index], dtype=jnp.float64)
-        ceiling = jnp.log(self.max_screening - self.min_screening)
-        capped = ceiling - 0.1 * jax.nn.softplus((ceiling - raw) / 0.1)
-        return jnp.clip(
-            jnp.exp(capped) + self.min_screening,
-            self.min_screening,
-            self.max_screening,
-        )
 
     def _encode_patch(self, patch: jax.Array) -> jax.Array:
         """Encodes one channel-first raster patch."""

@@ -1,4 +1,4 @@
-"""Log-linear patch encoder from patch-averaged landscape features."""
+"""Log-linear patch encoder with optional generalized Hölder power-mean pooling."""
 
 import math
 from collections.abc import Mapping, Sequence
@@ -28,77 +28,84 @@ from .base import (
 from .common import _encode_patches
 
 
-# Log-spaced uniform conductances screened before golden-section refinement.
 _SEARCH_GRID_SIZE = 256
 _REFINEMENT_STEPS = 40
-# Relative loss improvement required to move a scale-invariant loss's intercept.
 _IMPROVEMENT_RTOL = 1e-9
-# Scale of the cap's softplus, in log conductance.
 _CAP_SCALE = 0.1
+_ALPHA_TAYLOR_THRESHOLD = 1e-3
+_POOLING_MODES = ("mean", "holder")
+
+
+def _holder_power_mean(log_c_patches: jax.Array, alpha: jax.Array) -> jax.Array:
+    r"""Computes the exact smooth Hölder power-mean of positive conductances ``exp(log_c_patches)``.
+
+    Given patch log-conductances of shape ``(H_c, W_c, P * P)`` and scalar exponent
+    ``alpha``, evaluates:
+
+    .. math::
+        c_{\text{eff}} = \left(\frac{1}{P^2} \sum_{i=1}^{P^2} c_i^{\alpha}\right)^{1/\alpha}
+        = \exp\left(\frac{\operatorname{logsumexp}(\alpha \log c) - \log(P^2)}{\alpha}\right)
+
+    with an exact smooth Taylor expansion around ``alpha = 0`` (geometric mean).
+    """
+    z = jnp.asarray(log_c_patches)
+    n_pix = z.shape[-1]
+    mean_z = jnp.mean(z, axis=-1)
+    dz = z - mean_z[..., None]
+    var_z = jnp.mean(jnp.square(dz), axis=-1)
+    skew_z = jnp.mean(dz * dz * dz, axis=-1)
+
+    safe_alpha = jnp.where(jnp.abs(alpha) < _ALPHA_TAYLOR_THRESHOLD, 1.0, alpha)
+    exact_log = (
+        mean_z
+        + (jax.scipy.special.logsumexp(safe_alpha * dz, axis=-1) - math.log(n_pix)) / safe_alpha
+    )
+    taylor_log = mean_z + 0.5 * alpha * var_z + (alpha * alpha / 6.0) * skew_z
+    log_eff = jnp.where(jnp.abs(alpha) < _ALPHA_TAYLOR_THRESHOLD, taylor_log, exact_log)
+    return jnp.exp(log_eff)
 
 
 @final
 class LogLinearConductance(ConductanceModel):
     r"""A log-linear patch encoder with species-specific coefficients.
 
-    Patch-averaged landscape features form a linear predictor for each species.
+    Supports two sub-patch aggregation modes:
+
+    - ``pooling="mean"`` (default): averages landscape features over each
+      ``patch_size x patch_size`` patch before applying the log-linear map.
+    - ``pooling="holder"``: predicts log-conductance at native feature resolution
+      and aggregates conductances across each patch via a learnable generalized
+      Hölder power-mean with exponent :math:`\alpha_s = \alpha_{\max} \tanh(\text{raw\_alpha}_s)`
+      (:math:`\alpha = -1` harmonic/bottleneck, :math:`\alpha = 0` geometric/2D
+      isotropic limit, :math:`\alpha = +1` arithmetic/parallel corridors).
+
     Conductance is ``min_conductance + exp(predictor)``, capped smoothly at
-    ``max_conductance`` (see Notes). Coefficient columns follow the order of the
-    landscape features; coefficients and intercepts start at zero.
-    ``initialize_uniform_conductance`` starts the intercepts at the best uniform
-    conductance instead.
+    ``max_conductance``.
 
     Args:
-        in_channels:
-            Number of landscape features, in their retained feature order.
-        species: Species names, one coefficient row each in parameter order;
-            ``None`` (default) models one unnamed species.
-        patch_size: Side length of square raster patches, default 32. Both raster
-            dimensions must be divisible by it. Sampling units in the same patch
-            share a vertex.
-        patch_microbatch_size: Maximum patches encoded together; ``None`` encodes all
-            patches at once. It bounds the peak memory of the backbone.
-        min_conductance: Positive floor, default 0.01, added to the exponentiated linear
-            predictor.
-        max_conductance: Positive cap, default 1000.
-        solver: Resistance solver of the effective-resistance layer: a Lineax solver
-            that ``jaxscape.ResistanceDistance(solver=...)`` accepts, with its own
-            settings, which must hold no JAX arrays, or ``None`` (default) for JAXScape's
-            default solver, ``ResistanceDistance().solver``.
-
-    Notes:
-        Prepare feature scaling and categorical reference levels before building a
-        region batch, and use full-rank coding with the intercept (for example,
-        k-1 indicators for k categories). ``train`` estimates each species'
-        coefficients from all of its regions (complete pooling); species share no
-        parameters.
-
-        The intercept scales the exponential before the floor and cap, so those
-        limits change relative conductances near them. Maximum-likelihood
-        population effects (MLPE) losses standardize ecological distances, so
-        they identify conductances up to a common factor.
-
-        With $c_{\min}$ = ``min_conductance``, $c_{\max}$ = ``max_conductance`` and
-        the ceiling $L = \log(c_{\max} - c_{\min})$, conductance is
-        $c_{\min} + \exp(L - s \log(1 + e^{(L - \eta) / s}))$ with $s = 0.1$. It is
-        infinitely differentiable in the linear predictor $\eta$, within a relative
-        $5 \times 10^{-6}$ of $c_{\min} + e^{\eta}$ one log unit or more below the
-        ceiling, and approaches $c_{\max}$ above it.
+        in_channels: Number of landscape features, in their retained feature order.
+        species: Species names, one coefficient row each; ``None`` models one unnamed species.
+        patch_size: Side length of square raster patches, default 32.
+        patch_microbatch_size: Maximum patches encoded together; ``None`` encodes all at once.
+        min_conductance: Positive conductance floor, default 0.01.
+        max_conductance: Positive conductance cap, default 1000.0.
+        pooling: Sub-patch pooling mode, ``"mean"`` (default) or ``"holder"``.
+        alpha_max: Smooth bound :math:`|\alpha_s| < \alpha_{\max}` when ``pooling="holder"``.
+        solver: Resistance solver, or ``None`` for JAXScape's default solver.
     """
 
     coefficients: jax.Array
     intercepts: jax.Array
-    log_screening: jax.Array | None = None
+    raw_alpha: jax.Array | None
     species: tuple[str, ...] | None = eqx.field(static=True)
     in_channels: int = eqx.field(static=True)
     patch_size: int = eqx.field(static=True)
     patch_microbatch_size: int | None = eqx.field(static=True)
     min_conductance: float = eqx.field(static=True)
     max_conductance: float = eqx.field(static=True)
+    pooling: str = eqx.field(static=True)
+    alpha_max: float = eqx.field(static=True)
     solver: lx.AbstractLinearSolver = eqx.field(static=True)
-    grounded: bool = eqx.field(default=False, static=True)
-    min_screening: float = eqx.field(default=1e-6, static=True)
-    max_screening: float = eqx.field(default=100.0, static=True)
 
     def __init__(
         self,
@@ -109,15 +116,22 @@ class LogLinearConductance(ConductanceModel):
         patch_microbatch_size: int | None = None,
         min_conductance: float = 0.01,
         max_conductance: float = 1000.0,
+        pooling: str = "mean",
+        alpha_max: float = 1.5,
         solver: lx.AbstractLinearSolver | None = None,
-        grounded: bool = False,
-        initial_screening: float = 1e-2,
-        min_screening: float = 1e-6,
-        max_screening: float = 100.0,
     ):
         in_channels = _positive_integer("in_channels", in_channels)
         species = _species_names(species)
         patch_size = _positive_integer("patch_size", patch_size)
+        if pooling not in _POOLING_MODES:
+            raise ValueError(f"pooling must be one of {_POOLING_MODES!r}, got {pooling!r}")
+        if (
+            isinstance(alpha_max, bool)
+            or not isinstance(alpha_max, Real)
+            or not math.isfinite(alpha_max)
+            or alpha_max <= 0
+        ):
+            raise ValueError("alpha_max must be a finite positive real number")
         if (
             any(
                 isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value)
@@ -127,18 +141,6 @@ class LogLinearConductance(ConductanceModel):
         ):
             raise ValueError(
                 "Require finite conductance bounds 0 < min_conductance < max_conductance"
-            )
-        if not isinstance(grounded, bool):
-            raise TypeError("grounded must be a bool")
-        if (
-            any(
-                isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value)
-                for value in (initial_screening, min_screening, max_screening)
-            )
-            or not 0 < min_screening < initial_screening < max_screening
-        ):
-            raise ValueError(
-                "Require finite screening bounds 0 < min_screening < initial_screening < max_screening"
             )
         patch_microbatch_size = _positive_integer(
             "patch_microbatch_size", patch_microbatch_size, optional=True
@@ -150,91 +152,68 @@ class LogLinearConductance(ConductanceModel):
         self.patch_microbatch_size = patch_microbatch_size
         self.min_conductance = float(min_conductance)
         self.max_conductance = float(max_conductance)
+        self.pooling = pooling
+        self.alpha_max = float(alpha_max)
         self.solver = solver
-        self.grounded = grounded
-        self.min_screening = float(min_screening)
-        self.max_screening = float(max_screening)
         count = _species_rows(species)
         self.coefficients = jnp.zeros((count, in_channels))
         self.intercepts = jnp.zeros(count)
-        self.log_screening = (
-            jnp.full(count, math.log(float(initial_screening) - float(min_screening)))
-            if grounded
-            else None
-        )
+        self.raw_alpha = jnp.zeros(count) if pooling == "holder" else None
 
-    @property
-    def log_gamma(self) -> jax.Array | None:
-        """Alias for ``log_screening`` (the trainable log-screening parameter of ``L + gamma * I``)."""
-        return self.log_screening
-
-    def screening(self, species_index: int | jax.Array) -> jax.Array | None:
-        """Returns one species' positive screening parameter ``gamma`` for ``L + gamma * I``, or ``None``."""
-        if not self.grounded or self.log_screening is None:
+    def pooling_alpha(self, species_index: int | jax.Array) -> jax.Array | None:
+        """Returns one species' bounded Hölder exponent ``alpha_s`` when ``pooling="holder"``."""
+        if self.pooling != "holder" or self.raw_alpha is None:
             return None
-        raw = self.log_screening[species_index]
-        ceiling = jnp.log(self.max_screening - self.min_screening)
-        capped = ceiling - _CAP_SCALE * jax.nn.softplus((ceiling - raw) / _CAP_SCALE)
-        return jnp.clip(
-            jnp.exp(capped) + self.min_screening,
-            self.min_screening,
-            self.max_screening,
-        )
+        return self.alpha_max * jnp.tanh(self.raw_alpha[species_index])
 
     def backbone(self, features: jax.Array) -> jax.Array:
-        """Averages landscape features over each patch.
-
-        Args:
-            features: Landscape features with shape ``(rows, columns, in_channels)``.
-
-        Returns:
-            Patch means with shape ``(rows // patch_size, columns // patch_size,
-            in_channels)``.
-        """
+        """Prepares patch features (patch means for ``"mean"``, full patches for ``"holder"``)."""
         if features.ndim != 3 or features.shape[-1] != self.in_channels:
             raise ValueError(f"Expected row, column, feature data with {self.in_channels} features")
-        return _encode_patches(self, features, partial(jnp.mean, axis=(1, 2)))
+        if self.pooling == "mean":
+            return _encode_patches(self, features, partial(jnp.mean, axis=(1, 2)))
+        h, w, c = features.shape
+        p = self.patch_size
+        if h % p != 0 or w % p != 0:
+            raise ValueError(f"Raster dimensions {(h, w)} must be divisible by patch_size={p}")
+        return features.reshape(h // p, p, w // p, p, c).transpose(0, 2, 1, 3, 4)
 
-    def conductance(self, latent: jax.Array, species_index: int | jax.Array) -> jax.Array:
-        """Computes one species' conductance surface from patch-averaged landscape features.
-
-        Args:
-            latent: Patch means returned by ``backbone``.
-            species_index: Parameter row of the species, an integer or a scalar
-                integer array.
-
-        Returns:
-            Conductances between ``min_conductance`` and ``max_conductance``, one
-            per vertex.
-        """
-        predictor = self._linear_predictor(latent, species_index)
-        # The clip acts only within rounding of the bounds.
+    def _predictor_to_conductance(self, predictor: jax.Array) -> jax.Array:
         return jnp.clip(
             jnp.exp(self._capped(predictor)) + self.min_conductance,
             self.min_conductance,
             self.max_conductance,
         )
 
+    def conductance(self, latent: jax.Array, species_index: int | jax.Array) -> jax.Array:
+        """Computes one species' coarse conductance surface on the circuit grid."""
+        if self.pooling == "mean":
+            return self._predictor_to_conductance(self._linear_predictor(latent, species_index))
+        # latent has shape (H_c, W_c, p, p, C)
+        predictor = self._linear_predictor(latent, species_index)
+        c_fine = self._predictor_to_conductance(predictor)
+        h_c, w_c, p1, p2 = c_fine.shape
+        log_c_patches = jnp.log(c_fine).reshape(h_c, w_c, p1 * p2)
+        alpha = self.pooling_alpha(species_index)
+        assert alpha is not None
+        return jnp.clip(
+            _holder_power_mean(log_c_patches, alpha),
+            self.min_conductance,
+            self.max_conductance,
+        )
+
+    def conductance_high_res(
+        self, features: jax.Array, species_index: int | jax.Array = 0
+    ) -> jax.Array:
+        """Evaluates conductance at native input feature resolution (e.g. ``10 m`` or ``30 m``)."""
+        if features.ndim != 3 or features.shape[-1] != self.in_channels:
+            raise ValueError(
+                f"Expected (H, W, {self.in_channels}) feature array, got {features.shape}"
+            )
+        return self._predictor_to_conductance(self._linear_predictor(features, species_index))
+
     def is_saturated(self, latent: jax.Array, species_index: int | jax.Array) -> jax.Array:
-        """Returns where one species' conductance sits at the conductance floor or cap.
-
-        There, the coefficients do not act as they do elsewhere. Below the floor, a
-        change of the linear predictor moves log conductance by less than half as
-        much. At the cap, it moves log conductance in excess of ``min_conductance`` by
-        at most half as much.
-
-        Args:
-            latent: Feature vectors with shape ``(..., in_channels)``, at any grain:
-                the patch means returned by ``backbone``, or landscape features at
-                their own resolution.
-            species_index: Parameter row of the species, an integer or a scalar
-                integer array.
-
-        Returns:
-            A boolean array with shape ``(...)``, true where the exponential of the
-            linear predictor is below ``min_conductance``, or where the linear
-            predictor reaches the ceiling ``log(max_conductance - min_conductance)``.
-        """
+        """Returns where one species' conductance sits at the conductance floor or cap."""
         predictor = self._linear_predictor(latent, species_index)
         below_floor = jnp.exp(predictor) < self.min_conductance
         return below_floor | (predictor >= self._ceiling())
@@ -243,51 +222,17 @@ class LogLinearConductance(ConductanceModel):
         return latent @ self.coefficients[species_index] + self.intercepts[species_index]
 
     def _ceiling(self) -> jax.Array:
-        """Returns the linear predictor at which ``min_conductance + exp`` reaches the cap."""
         return jnp.log(self.max_conductance - self.min_conductance)
 
     def _capped(self, predictor: jax.Array) -> jax.Array:
-        """Returns the log conductance in excess of ``min_conductance``: the capped predictor."""
         ceiling = self._ceiling()
-        # Written from the ceiling, the value stays at most the ceiling for any predictor.
         return ceiling - _CAP_SCALE * jax.nn.softplus((ceiling - predictor) / _CAP_SCALE)
 
     def _uncapped(self, excess: jax.Array) -> jax.Array:
-        """Returns the linear predictor whose capped value is ``excess``, below the ceiling."""
         return excess - _CAP_SCALE * jnp.log(-jnp.expm1((excess - self._ceiling()) / _CAP_SCALE))
 
     def feature_effects(self, feature_names: Sequence[str]) -> dict[str, tuple[float, ...]]:
-        """Returns each feature's log-conductance coefficient per species, by feature name.
-
-        Each feature's effect is its coefficient in the linear predictor: the change
-        in log conductance, before the floor and cap, when the feature's patch mean
-        increases by one. Effects follow the model's ``species`` order; a model with
-        one unnamed species gives one effect per feature.
-
-        When the features are the fractions of a categorical raster's classes with
-        one class omitted, the omitted class is the reference class. A feature's
-        effect then compares a patch covered by that class with a patch covered by
-        the reference class: ``exp(effect)`` is the ratio of their conductances in
-        excess of ``min_conductance``, below the cap. The difference of two effects
-        compares their two classes. A positive effect marks a class more conductive
-        than the reference class.
-
-        Args:
-            feature_names: Names of the landscape features in channel order, such as
-                ``region.feature_names`` of the training regions.
-
-        Returns:
-            A mapping from feature name, in channel order, to that feature's
-            log-conductance coefficient for each species.
-
-        Raises:
-            ValueError: If the names are not unique, nonempty strings, one per feature.
-
-        Examples:
-            >>> effects = distance_model.feature_effects(region.feature_names)
-            >>> effects["grassland"]
-            (-0.08,)
-        """
+        """Returns each feature's log-conductance coefficient per species, by feature name."""
         names = _feature_names(feature_names)
         if len(names) != self.in_channels:
             raise ValueError(
@@ -305,50 +250,7 @@ def initialize_uniform_conductance(
     | Mapping[str, PairwiseObservations | Sequence[PairwiseObservations]],
     loss: AbstractLoss,
 ) -> LogLinearConductance:
-    """Initializes a log-linear patch encoder at the best uniform conductance.
-
-    Coefficients are set to zero, so every vertex of the conductance grid graph
-    has the same conductance ``C``. Each species' intercept is set to the ``C``
-    minimizing ``loss`` on that species' pairwise genetic observations, with the
-    region and species weighting of ``train``.
-
-    On a uniform conductance grid graph, effective resistance scales as ``1 / C``.
-    The search runs one effective-resistance solve per region at unit
-    conductance, then a one-dimensional search over ``log(C)`` in the open
-    interval ``(min_conductance, max_conductance)``: a log-spaced grid, refined
-    by golden-section search.
-
-    Args:
-        model: Log-linear patch encoder providing the conductance bounds, patch
-            size, resistance solver, and species.
-        region: One region batch, a sequence, or a mapping keyed by region name,
-            as accepted by ``train``.
-        observations: Pairwise genetic observations aligned with the regions, as
-            accepted by ``train``.
-        loss: Loss whose weighted value the uniform conductance minimizes.
-
-    Returns:
-        A copy of ``model`` with zero coefficients and one fitted intercept per
-        species.
-
-    Raises:
-        TypeError: ``model`` is not a ``LogLinearConductance`` or ``loss`` is not
-            an ``AbstractLoss``.
-        ValueError: The inputs violate the contract that ``train`` enforces.
-        RuntimeError: float64 is disabled.
-
-    Notes:
-        Losses that identify an absolute conductance scale, such as ``Log1pLoss``,
-        depend on the uniform conductance. Maximum-likelihood population effects
-        (MLPE) losses do not, so an intercept stays unless the loss improves on it.
-
-    Examples:
-        >>> distance_model = initialize_uniform_conductance(
-        ...     LogLinearConductance(3, patch_size=8), region, observations, Log1pLoss()
-        ... )
-        >>> state = train(region, observations, distance_model=distance_model,
-        ...               config=TrainingConfig(loss=Log1pLoss(), steps=100))
-    """
+    """Initializes a log-linear patch encoder at the best uniform conductance."""
     _require_float64()
     if not isinstance(model, LogLinearConductance):
         raise TypeError("initialize_uniform_conductance requires a LogLinearConductance")
@@ -366,8 +268,6 @@ def initialize_uniform_conductance(
         for group in groups
     }
     loss_state = loss._initialize(contexts)
-    # Bookkeeping runs in NumPy on the host; each species' search is one compiled program.
-    # Traced bounds keep XLA from constant-folding the search grid with different rounding.
     bounds = np.asarray([math.log(model.min_conductance), math.log(model.max_conductance)])
     intercepts = np.array(model.intercepts)
     for index in range(len(_model_species(model))):
@@ -402,12 +302,6 @@ def initialize_uniform_conductance(
 def _unit_conductance_resistances(
     model: LogLinearConductance, regions: Mapping[str, RegionBatch]
 ) -> dict[str, tuple[dict[int, int], np.ndarray]]:
-    """Computes effective resistances among sampling-unit vertices at unit conductance.
-
-    Regions of one raster shape share a resistance solver. Returns, by region name,
-    the resistance-matrix row of each sampling-unit pixel, shared by the sampling
-    units of every species, and the float64 matrix.
-    """
     contexts = {}
     results = {}
     for name, region in regions.items():
@@ -433,7 +327,6 @@ def _unit_conductance_resistances(
 
 
 def _species_loss(log_conductance, loss, distances, contexts, states, weights):
-    """Returns the weighted loss of one species' region–species groups at a uniform conductance."""
     conductance = jnp.exp(log_conductance)
     values = [
         loss._value(unit / conductance, context, state)
@@ -444,22 +337,17 @@ def _species_loss(log_conductance, loss, distances, contexts, states, weights):
 
 @eqx.filter_jit
 def _best_intercept(loss, distances, contexts, states, weights, bounds, model, species_index):
-    """Returns a species' intercept at the uniform conductance minimizing its loss."""
     intercept = model.intercepts[species_index]
     current = jnp.log(model.min_conductance + jnp.exp(model._capped(intercept)))
     log_conductance = _best_log_conductance(
         loss, distances, contexts, states, weights, bounds, current
     )
-    # Conductance min_conductance + exp(excess), written stably near the floor.
     excess = bounds[0] + jnp.log(jnp.expm1(log_conductance - bounds[0]))
-    # The search keeps the current conductance unless the loss improves; so does the intercept.
     best = jnp.where(log_conductance == current, intercept, model._uncapped(excess))
     return best.astype(model.intercepts.dtype)
 
 
 def _best_log_conductance(loss, distances, contexts, states, weights, bounds, current):
-    """Returns the log uniform conductance minimizing a species' loss inside open bounds."""
-
     def value(log_conductance):
         return _species_loss(log_conductance, loss, distances, contexts, states, weights)
 
@@ -476,11 +364,9 @@ def _best_log_conductance(loss, distances, contexts, states, weights, bounds, cu
         keep_left = value(inner_left) < value(inner_right)
         return jnp.where(keep_left, left, inner_left), jnp.where(keep_left, inner_right, right)
 
-    # The bracket stays wider than float64 spacing, so its midpoint is inside the bounds.
     left, right = jax.lax.fori_loop(0, _REFINEMENT_STEPS, refine, (edges[best], edges[best + 2]))
     refined = (left + right) / 2
     current_value = value(current)
-    # A nonfinite loss at the current intercept never blocks the refined optimum.
     improves = ~jnp.isfinite(current_value) | (
         value(refined) < current_value - _IMPROVEMENT_RTOL * jnp.abs(current_value)
     )

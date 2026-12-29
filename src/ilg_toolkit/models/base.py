@@ -222,11 +222,6 @@ class ConductanceModel(AbstractDistanceModel):
             columns // patch_size)``, one per vertex.
         """
 
-    def screening(self, species_index: int | jax.Array) -> jax.Array | None:
-        """Returns one species' Laplacian screening parameter ``gamma > 0``, or ``None`` if unscreened."""
-        del species_index
-        return None
-
     def ecological_distances(
         self,
         latent: jax.Array,
@@ -648,9 +643,7 @@ def _resistance_distances(
     surface = model.conductance(latent, species_index)
     if context is None:
         context = _resistance_context(surface.shape, model.solver)
-    resistances, context = _effective_resistance(
-        surface, nodes, context=context, screening=model.screening(species_index)
-    )
+    resistances, context = _effective_resistance(surface, nodes, context=context)
     return resistances[indices], context
 
 

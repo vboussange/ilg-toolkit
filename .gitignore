@@ -29,3 +29,6 @@ logs/
 *.npy
 *.npz
 *.parquet
+
+# Temporary symlink while queued SLURM jobs finish
+loop_wade.py

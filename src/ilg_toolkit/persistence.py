@@ -111,12 +111,6 @@ def _model_metadata(model):
     head = model.calibration_head
     if isinstance(head, DirectCalibrationHead):
         calibration_head = {"kind": "direct"}
-        if head.saturation_params is not None:
-            calibration_head["saturation_kind"] = head.saturation_kind
-            calibration_head["groups"] = [
-                {"region": region, "species": species}
-                for region, species in head.saturation_params
-            ]
     elif isinstance(head, MLPECalibrationHead):
         calibration_head = {
             "kind": "mlpe",
@@ -163,9 +157,6 @@ def _calibration_template(metadata) -> MLPECalibration:
         optimizer_iterations=0,
         optimizer_message=metadata["optimizer_message"],
         converged=False,
-        saturation_rate=1.0 if loss.sat_head else None,
-        saturation_scale=1.0 if loss.sat_head else None,
-        saturation_kind=loss.sat_head_type,
     )
 
 
@@ -185,17 +176,7 @@ def _model_template[DistanceModel: AbstractDistanceModel](
         object.__setattr__(distance_model, "species", _species_names(species))
     saved_head = metadata["calibration_head"]
     if saved_head["kind"] == "direct":
-        groups = saved_head.get("groups")
-        sat_params = (
-            {(group["region"], group["species"]): (1.0, 1.0, 0.0, 1.0) for group in groups}
-            if groups is not None
-            else None
-        )
-        head = DirectCalibrationHead(
-            target,
-            saturation_params=sat_params,
-            saturation_kind=saved_head.get("saturation_kind", "exp"),
-        )
+        head = DirectCalibrationHead(target)
     elif saved_head["kind"] == "mlpe":
         head = MLPECalibrationHead(
             target,

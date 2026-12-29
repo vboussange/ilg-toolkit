@@ -13,7 +13,6 @@ from scipy.optimize import minimize
 from ..data import PairwiseObservations
 from .covariance import _max_log_variance_ratio, _MAX_ROUNDOFF_BOUND
 from .likelihood import (
-    _apply_saturation_link,
     _finalize_mlpe_fit,
     _MLPEFit,
     _profiled_mlpe_ml_fit,
@@ -96,49 +95,6 @@ def _optimizer_value_and_gradient(
     return jax.value_and_grad(objective)(parameters)
 
 
-@partial(jax.jit, static_argnames=("n_populations", "sat_head_type", "sat_beta_prior_sd"))
-def _sat_optimizer_value_and_gradient(
-    parameters,
-    distances,
-    targets,
-    left,
-    right,
-    *,
-    max_log_ratio,
-    jitter,
-    distance_scale_ref,
-    sat_head_type="exp",
-    sat_beta_prior_sd=1.0,
-    **options,
-):
-    """Returns the profiled negative log likelihood and gradient with a saturation link."""
-
-    def objective(parameters):
-        log_variances = _log_variances(
-            parameters[:2], max_log_ratio=max_log_ratio, jitter=jitter
-        )
-        beta = parameters[2]
-        transformed = _apply_saturation_link(
-            distances, beta, scale=distance_scale_ref, kind=sat_head_type
-        )
-        nll = _profiled_mlpe_ml_fit(
-            transformed,
-            targets,
-            left,
-            right,
-            raw_variances=_raw_from_log_variances(log_variances),
-            distance_center=None,
-            distance_scale=None,
-            jitter=jitter,
-            **options,
-        )[0]
-        if sat_beta_prior_sd is not None:
-            nll = nll + 0.5 * (beta / sat_beta_prior_sd) ** 2
-        return nll
-
-    return jax.value_and_grad(objective)(parameters)
-
-
 @final
 class MLPECalibration(eqx.Module):
     """One region–species group's MLPE calibration on the model scale.
@@ -202,35 +158,6 @@ class MLPECalibration(eqx.Module):
     optimizer_iterations: int
     optimizer_message: str
     converged: bool = True
-    saturation_rate: float | None = None
-    saturation_scale: float | None = None
-    saturation_kind: str = "exp"
-
-    @property
-    def sat_beta(self) -> float | None:
-        """Learned dimensionless saturation rate ``beta`` when ``sat_head=True``, else ``None``."""
-        return self.saturation_rate
-
-    @property
-    def sat_beta_raw(self) -> float | None:
-        """Unnormalized rate ``beta / saturation_scale`` when ``sat_head=True``, else ``None``."""
-        if self.saturation_rate is None or self.saturation_scale is None:
-            return None
-        return self.saturation_rate / self.saturation_scale
-
-    @property
-    def sat_d_max(self) -> float | None:
-        """Asymptotic genetic distance scale ``D_max`` when ``sat_head=True`` and ``beta > 0``."""
-        if self.saturation_rate is None or self.saturation_rate <= 0.0:
-            return None
-        return self.slope / (self.distance_scale * self.saturation_rate)
-
-    @property
-    def sat_alpha(self) -> float | None:
-        """Baseline offset ``alpha`` when ``sat_head=True``, else ``None``."""
-        if self.saturation_rate is None:
-            return None
-        return self.intercept - self.slope * self.distance_center / self.distance_scale
 
     def __check_init__(self):
         scalars = (
@@ -244,14 +171,6 @@ class MLPECalibration(eqx.Module):
         )
         if not all(math.isfinite(value) for value in scalars):
             raise MLPEError("MLPE calibration cannot retain nonfinite fit diagnostics")
-        if self.saturation_rate is not None and (
-            not math.isfinite(self.saturation_rate) or self.saturation_rate < 0
-        ):
-            raise MLPEError("MLPE calibration saturation_rate must be finite and nonnegative")
-        if self.saturation_scale is not None and (
-            not math.isfinite(self.saturation_scale) or self.saturation_scale <= 0
-        ):
-            raise MLPEError("MLPE calibration saturation_scale must be finite and positive")
         if self.distance_scale <= self.loss.min_distance_scale or min(
             self.unit_variance, self.residual_variance
         ) < self.loss.variance_floor * (1 - 8 * np.finfo(float).eps):
@@ -281,9 +200,6 @@ def _calibration_from_fit(
     optimizer_iterations: int,
     optimizer_message: str,
     converged: bool = True,
-    saturation_rate: float | None = None,
-    saturation_scale: float | None = None,
-    saturation_kind: str = "exp",
 ) -> MLPECalibration:
     """Builds an MLPE calibration from a finalized fit and its bookkeeping."""
     mean, covariance = fit.posterior
@@ -303,9 +219,6 @@ def _calibration_from_fit(
         optimizer_iterations=optimizer_iterations,
         optimizer_message=optimizer_message,
         converged=converged,
-        saturation_rate=saturation_rate,
-        saturation_scale=saturation_scale,
-        saturation_kind=saturation_kind,
     )
 
 
@@ -379,144 +292,6 @@ def _fit_mlpe(
         variance_floor=0.0,
         jitter=loss.jitter,
     )
-
-    if getattr(loss, "sat_head", False):
-        r_scale = max(float(np.mean(distances)), 1e-12)
-        beta_min = 0.0
-        beta_max = 50.0
-        sat_kind = getattr(loss, "sat_head_type", "exp")
-        sat_beta_prior_sd = getattr(loss, "sat_beta_prior_sd", 1.0)
-        sat_kernel_options = {
-            k: v for k, v in kernel_options.items() if k not in ("distance_center", "distance_scale")
-        }
-
-        def sat_objective(parameters):
-            value, gradient = _sat_optimizer_value_and_gradient(
-                jnp.asarray(parameters),
-                *kernel_inputs,
-                max_log_ratio=max_log_ratio,
-                distance_scale_ref=r_scale,
-                sat_head_type=sat_kind,
-                sat_beta_prior_sd=sat_beta_prior_sd,
-                **sat_kernel_options,
-            )
-            value, gradient = float(value), np.asarray(gradient)
-            if not math.isfinite(value) or not np.isfinite(gradient).all():
-                return float("inf"), np.zeros_like(parameters)
-            return value, gradient
-
-        def sat_stationary(result):
-            lower = np.array([log_floor, log_floor, beta_min])
-            upper = np.array([np.inf, log_upper, beta_max])
-            projected_gradient = result.x - np.clip(result.x - result.jac, lower, upper)
-            tolerance = _GRADIENT_TOLERANCE + _GRADIENT_TOLERANCE_PER_PAIR * len(distances)
-            return np.abs(projected_gradient).max() <= tolerance
-
-        def sat_at_ratio_limit(result):
-            share = _log_limit_share(result.x[:2], max_log_ratio=max_log_ratio, jitter=loss.jitter)
-            return share > -math.log(2)
-
-        def sat_descend(parameters):
-            iterations, best = 0, None
-            while True:
-                result = minimize(
-                    sat_objective,
-                    parameters,
-                    jac=True,
-                    method="L-BFGS-B",
-                    bounds=[(log_floor, None), (log_floor, log_upper), (beta_min, beta_max)],
-                    options={"maxiter": max_iterations - iterations, "ftol": 1e-12, "gtol": 1e-9},
-                )
-                iterations += result.nit
-                limited = sat_at_ratio_limit(result)
-                progress = math.inf if best is None else best.fun - result.fun
-                if best is None or progress > 0.0:
-                    best = result
-                if (
-                    (sat_stationary(result) and not limited)
-                    or iterations >= max_iterations
-                    or progress <= (_SAME_OPTIMUM_TOLERANCE if limited else 0.0)
-                ):
-                    best.nit = iterations
-                    return best
-                new_var = np.asarray(
-                    _log_variances(
-                        jnp.asarray(result.x[:2]), max_log_ratio=max_log_ratio, jitter=loss.jitter
-                    )
-                )
-                parameters = np.array([new_var[0], new_var[1], float(result.x[2])])
-
-        sat_results = []
-        for fraction in (0.05, 0.25, 0.5, 0.85, 0.998):
-            unit = max(response_variance * fraction / 2, loss.variance_floor * 10)
-            residual = max(response_variance * (1 - fraction), loss.variance_floor * 10)
-            log_u, log_z = float(math.log(unit)), float(math.log(residual))
-            for beta_init in (0.0, 0.25, 1.5):
-                sat_results.append(
-                    sat_descend(np.array([log_u, log_z, beta_init]))
-                )
-        best = min(candidate.fun for candidate in sat_results)
-        if not math.isfinite(best):
-            raise MLPEError(
-                "No deterministic MLPE saturation optimization start reached a finite likelihood"
-                "; check distance variation"
-            )
-        result = min(
-            sat_results,
-            key=lambda candidate: (
-                candidate.fun - best > _SAME_OPTIMUM_TOLERANCE,
-                sat_at_ratio_limit(candidate),
-                not sat_stationary(candidate),
-                not candidate.success,
-                candidate.fun,
-            ),
-        )
-        if sat_at_ratio_limit(result):
-            raise MLPEError(
-                "The highest MLPE likelihood lies above half the variance ratio limit "
-                f"(eps * (1 + 2 * max_degree * unit / (residual + jitter)) <= {_MAX_ROUNDOFF_BOUND})"
-            )
-        if not sat_stationary(result):
-            raise MLPEError(
-                "The MLPE optimization start with the highest likelihood stopped away from a "
-                f"local optimum after {result.nit} iterations: {result.message}"
-            )
-        beta_hat = float(result.x[2])
-        log_variances = _log_variances(
-            jnp.asarray(result.x[:2]), max_log_ratio=max_log_ratio, jitter=loss.jitter
-        )
-        transformed = _apply_saturation_link(
-            kernel_inputs[0], beta_hat, scale=r_scale, kind=sat_kind
-        )
-        transformed_np = np.asarray(transformed)
-        t_center, t_scale = float(np.mean(transformed_np)), float(np.std(transformed_np, ddof=1))
-        if not math.isfinite(t_scale) or t_scale <= loss.min_distance_scale:
-            raise MLPEError("Saturated calibration distances are constant or ill-scaled")
-        sat_final_options = {
-            **sat_kernel_options,
-            "distance_center": t_center,
-            "distance_scale": t_scale,
-        }
-        fit = _finalize_mlpe_fit(
-            transformed,
-            *kernel_inputs[1:],
-            raw_variances=_raw_from_log_variances(log_variances),
-            **sat_final_options,
-        )
-        fit = fit._replace(variances=np.exp(log_variances))
-        if not all(np.isfinite(value).all() for value in jax.tree.leaves(fit)):
-            raise MLPEError("Fitted population-effect posterior is nonfinite")
-        return _calibration_from_fit(
-            fit,
-            population_ids=population_ids,
-            calibration_pairs=pairs,
-            loss=loss,
-            optimizer_iterations=int(result.nit),
-            optimizer_message=str(result.message),
-            saturation_rate=beta_hat,
-            saturation_scale=r_scale,
-            saturation_kind=sat_kind,
-        )
 
     def objective(parameters):
         value, gradient = _optimizer_value_and_gradient(

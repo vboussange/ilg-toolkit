@@ -146,6 +146,7 @@ def test_saturation_keeps_the_leading_dimensions(leading_shape):
         {"max_conductance": 0.001},
         {"max_conductance": float("inf")},
         {"max_conductance": float("nan")},
+        {"pooling": "invalid"},
         {"solver": "default"},
     ],
 )
@@ -536,3 +537,42 @@ def test_uniform_initialization_shares_one_solver_across_regions_of_one_shape(cu
         initialize_uniform_conductance(iterative, regions, observations, Log1pLoss()).intercepts,
         rtol=1e-6,
     )
+
+
+def test_holder_pooling_uniform_init_and_high_res_conductance():
+    model = LogLinearConductance(2, patch_size=2, pooling="holder")
+    feats = jnp.array(
+        [
+            [[0.0, 0.0], [1.0, 0.0]],
+            [[0.0, 0.0], [1.0, 0.0]],
+        ],
+        dtype=jnp.float64,
+    )
+    latent = model.backbone(feats)
+    assert latent.shape == (1, 1, 2, 2, 2)
+    # Zero coefficients -> uniform conductance 1 + 0.01 = 1.01
+    c_eff = model.conductance(latent, 0)
+    assert c_eff.shape == (1, 1)
+    np.testing.assert_allclose(c_eff, 1.01, atol=1e-6)
+    c_hi = model.conductance_high_res(feats, 0)
+    assert c_hi.shape == (2, 2)
+    np.testing.assert_allclose(c_hi, 1.01, atol=1e-6)
+    assert float(model.pooling_alpha(0)) == pytest.approx(0.0)
+
+
+def test_holder_pooling_alpha_monotonicity_on_heterogeneous_patch():
+    base = eqx.tree_at(
+        lambda m: (m.coefficients, m.intercepts),
+        LogLinearConductance(1, patch_size=2, pooling="holder", alpha_max=1.5),
+        (jnp.array([[1.0]]), jnp.array([0.0])),
+    )
+    feats = jnp.array([[[-2.0], [2.0]], [[-2.0], [2.0]]], dtype=jnp.float64)
+    latent = base.backbone(feats)
+    c_hi_ref = np.asarray(base.conductance_high_res(feats, 0))
+
+    values = []
+    for raw_alpha in (-1.0, 0.0, 1.0):
+        model = eqx.tree_at(lambda m: m.raw_alpha, base, jnp.array([raw_alpha]))
+        values.append(float(model.conductance(latent, 0)[0, 0]))
+        np.testing.assert_allclose(np.asarray(model.conductance_high_res(feats, 0)), c_hi_ref)
+    assert values[0] < values[1] < values[2]

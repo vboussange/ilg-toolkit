@@ -132,7 +132,9 @@ class IBDModel(AbstractDistanceModel):
         # 64-bit vertex coordinates give float64 distances.
         rows, columns = jnp.divmod(nodes.astype(jnp.int64), latent.shape[1])
         distances = jnp.hypot(rows[left] - rows[right], columns[left] - columns[right])
-        return self.slopes[species_index] * jax.numpy.log(distances) + self.intercepts[species_index]
+        return (
+            self.slopes[species_index] * jax.numpy.log(distances) + self.intercepts[species_index]
+        )
 
 
 def _inverse_softplus(value: float) -> float:

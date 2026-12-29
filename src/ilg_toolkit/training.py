@@ -734,9 +734,6 @@ def train[DistanceModel: AbstractDistanceModel](
     | None = None,
     state: TrainingState[DistanceModel] | None = None,
     on_step: Callable[[TrainingState[DistanceModel]], None] | None = None,
-    sat_head: bool | None = None,
-    sat_head_type: str | None = None,
-    sat_beta_prior_sd: Any = _UNSET,
 ) -> TrainingState[DistanceModel]:
     """Trains a distance model and its statistical parameters jointly across regions.
 
@@ -859,32 +856,6 @@ def train[DistanceModel: AbstractDistanceModel](
         distance_model = state.latest_model.distance_model
         config = state.config if config is None else config
     assert distance_model is not None and config is not None
-    if sat_head is not None:
-        if not isinstance(sat_head, bool):
-            raise ValueError("sat_head must be a bool or None")
-        if state is not None:
-            if sat_head != config.sat_head:
-                raise ValueError(
-                    "Continuation requires identical configuration; cannot change sat_head"
-                )
-        else:
-            config = replace(config, sat_head=sat_head)
-    if sat_head_type is not None:
-        if state is not None:
-            if sat_head_type != config.sat_head_type:
-                raise ValueError(
-                    "Continuation requires identical configuration; cannot change sat_head_type"
-                )
-        else:
-            config = replace(config, sat_head_type=sat_head_type)
-    if sat_beta_prior_sd is not _UNSET:
-        if state is not None:
-            if sat_beta_prior_sd != config.sat_beta_prior_sd:
-                raise ValueError(
-                    "Continuation requires identical configuration; cannot change sat_beta_prior_sd"
-                )
-        else:
-            config = replace(config, sat_beta_prior_sd=sat_beta_prior_sd)
     _reject_stateful_layers(distance_model)
     if on_step is not None and not callable(on_step):
         raise ValueError("on_step must be callable or None")
